@@ -428,7 +428,10 @@ about:
     - build-ci/Release/_deps/flatbuffers-src/LICENSE
     - build-ci/Release/_deps/gsl-src/LICENSE
     - build-ci/Release/_deps/onnx-src/LICENSE
-    - build-ci/Release/_deps/pytorch_cpuinfo-src/LICENSE
+    # onnxruntime does not use cpuinfo on riscv64
+    - if: target_platform != "linux-riscv64"
+      then:
+        - build-ci/Release/_deps/pytorch_cpuinfo-src/LICENSE
     - if: not unix
       then:
         - build-ci/Release/_deps/nlohmann_json-src/LICENSE.MIT
