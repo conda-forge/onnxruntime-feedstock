@@ -100,6 +100,7 @@ let wheel_args = if $cuda_enabled { ["--wheel_name_suffix=gpu"] } else { [] }
 let plat_args = if $cross_compiling {
     let plat_name = match $env.target_platform {
         "linux-aarch64" => "linux_aarch64"
+        "linux-riscv64" => "linux_riscv64"
         _ => { error make {msg: $"unknown wheel platform for `($env.target_platform)`"} }
     }
     ["--plat-name" $plat_name]

@@ -2,13 +2,14 @@ context:
   version: "1.32.0"
   # The staging output builds the Python bindings for this version only; the
   # onnxruntime output rebuilds them for each Python version.
-  staging_python: "3.13"
+  # linux-riscv64 has no Python older than 3.14.
+  staging_python: ${{ "3.14" if target_platform == "linux-riscv64" else "3.13" }}
   suffix: ${{ suffix | default("") }}
   novec: ${{ suffix == "-novec" }}
   cuda_enabled: ${{ cuda_compiler_version != "None" }}
   # conda-forge's TensorRT needs glibc 2.28, which only the CUDA 13 builds target.
   tensorrt_enabled: ${{ linux and cuda_compiler_version == "13.4" }}
-  build_number_base: 0
+  build_number_base: 1
   build_number: ${{ build_number_base + (200 if cuda_enabled else 0) }}
   build_ext: ${{ ("cuda" ~ (cuda_compiler_version | replace(".", ""))) if cuda_enabled else "cpu" }}
 
@@ -427,7 +428,10 @@ about:
     - build-ci/Release/_deps/flatbuffers-src/LICENSE
     - build-ci/Release/_deps/gsl-src/LICENSE
     - build-ci/Release/_deps/onnx-src/LICENSE
-    - build-ci/Release/_deps/pytorch_cpuinfo-src/LICENSE
+    # onnxruntime does not use cpuinfo on riscv64
+    - if: target_platform != "linux-riscv64"
+      then:
+        - build-ci/Release/_deps/pytorch_cpuinfo-src/LICENSE
     - if: not unix
       then:
         - build-ci/Release/_deps/nlohmann_json-src/LICENSE.MIT
