@@ -2,7 +2,8 @@ context:
   version: "1.32.0"
   # The staging output builds the Python bindings for this version only; the
   # onnxruntime output rebuilds them for each Python version.
-  staging_python: "3.13"
+  # linux-riscv64 has no Python older than 3.14.
+  staging_python: ${{ "3.14" if target_platform == "linux-riscv64" else "3.13" }}
   suffix: ${{ suffix | default("") }}
   novec: ${{ suffix == "-novec" }}
   cuda_enabled: ${{ cuda_compiler_version != "None" }}
