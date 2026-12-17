@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Harfouche <mark.harfouche@gmail.com>
+Date: Mon, 14 Dec 2026 00:14:37 -0500
+Subject: [PATCH 13/14] Use registered plugin EPs for provider types this build
+ lacks
+
+CreateExecutionProviderFactoryInstance already falls back to a library
+registered with register_execution_provider_library() for CUDA and for
+unknown provider names. A known provider type that the build does not
+include, like OpenVINOExecutionProvider without --use_openvino, fell
+through to `return nullptr`, so `providers=["OpenVINOExecutionProvider"]`
+ran on CPU even with the OpenVINO plugin EP registered. Try the
+registered plugin EPs there too.
+---
+ onnxruntime/python/onnxruntime_pybind_state.cc | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/onnxruntime/python/onnxruntime_pybind_state.cc b/onnxruntime/python/onnxruntime_pybind_state.cc
+index 9153f77..67e535a 100644
+--- a/onnxruntime/python/onnxruntime_pybind_state.cc
++++ b/onnxruntime/python/onnxruntime_pybind_state.cc
+@@ -1571,6 +1571,13 @@ static std::shared_ptr<IExecutionProviderFactory> CreateExecutionProviderFactory
+     // unknown provider
+     throw std::runtime_error("Unknown Provider Type: " + type);
+   }
++#if !defined(ORT_MINIMAL_BUILD)
++  // A known provider type that this build does not include, e.g. OpenVINOExecutionProvider,
++  // can still come from a library registered via register_execution_provider_library().
++  if (auto ep_factory = try_create_registered_plugin_factory(); ep_factory) {
++    return ep_factory;
++  }
++#endif
+   return nullptr;
+ }
+ 

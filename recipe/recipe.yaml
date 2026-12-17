@@ -50,6 +50,9 @@ source:
     # the onnxruntime output reconfigures the staging build tree, which must not
     # rebuild the CUDA provider on Windows
     - patches/0012-Keep-the-timestamp-of-the-unchanged-CUDA-12.9-header.patch
+    # route providers=["OpenVINOExecutionProvider"] etc. to a registered plugin EP
+    # https://github.com/microsoft/onnxruntime/issues/33556
+    - patches/0013-Use-registered-plugin-EPs-for-provider-types-this-bu.patch
 
 build:
   number: ${{ build_number }}
