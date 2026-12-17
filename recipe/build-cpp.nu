@@ -33,6 +33,17 @@ mut cmake_defines = [
     "CMAKE_POLICY_VERSION_MINIMUM=3.5"
 ]
 
+let ep_plugin_dir = $"($prefix)/share/onnxruntime/ep_plugins"
+if $is_win {
+    mkdir $"($env.PREFIX)/etc/conda/env_vars.d"
+    let env_vars = {ORT_EP_PLUGIN_PATH: ($ep_plugin_dir | str replace --all '\' '/')}
+    for name in ["onnxruntime" "onnxruntime-cpp"] {
+        $env_vars | to json | save --force $"($env.PREFIX)/etc/conda/env_vars.d/($name).json"
+    }
+} else {
+    $cmake_defines ++= [$"onnxruntime_EP_PLUGIN_DEFAULT_DIR=($ep_plugin_dir)"]
+}
+
 if $is_linux {
     # https://github.com/conda-forge/ctng-compiler-activation-feedstock/issues/143
     # Explicitly force non-executable stack to fix compatibility with glibc 2.41, due to:
