@@ -401,10 +401,11 @@ outputs:
       skip:
         - not tensorrt_enabled
       string: py${{ python | version_to_buildstring }}h${{ hash }}_${{ build_number }}_${{ build_ext }}
+      # onnxruntime looks for provider libraries next to the module that contains it,
+      # which for the statically linked Python bindings is onnxruntime/capi.
       script:
-        # onnxruntime looks for provider libraries next to the module that contains it,
-        # which for the statically linked Python bindings is onnxruntime/capi.
-        - install -D -m 755 build-ci/Release/libonnxruntime_providers_tensorrt.so "${SP_DIR}/onnxruntime/capi/libonnxruntime_providers_tensorrt.so"
+        content:
+          - install -D -m 755 build-ci/Release/libonnxruntime_providers_tensorrt.so "${SP_DIR}/onnxruntime/capi/libonnxruntime_providers_tensorrt.so"
       files:
         - lib/python*/site-packages/onnxruntime/capi/libonnxruntime_providers_tensorrt.so
       dynamic_linking:
