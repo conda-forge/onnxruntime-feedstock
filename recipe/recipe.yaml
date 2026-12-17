@@ -53,6 +53,9 @@ source:
     # route providers=["OpenVINOExecutionProvider"] etc. to a registered plugin EP
     # https://github.com/microsoft/onnxruntime/issues/33556
     - patches/0013-Use-registered-plugin-EPs-for-provider-types-this-bu.patch
+    # lazily register plugin EPs installed by packages like onnxruntime-ep-openvino
+    # https://github.com/microsoft/onnxruntime/issues/34658
+    - patches/0014-Discover-plugin-EP-libraries-and-register-them-once-.patch
 
 build:
   number: ${{ build_number }}
@@ -178,6 +181,7 @@ outputs:
           then:
             - Library/lib/onnxruntime_*.lib
             - Library/bin/onnxruntime_*.dll
+            - etc/conda/env_vars.d/onnxruntime-cpp.json
           else:
             - lib/libonnxruntime*
     requirements:
@@ -262,6 +266,9 @@ outputs:
       # lib/python/site-packages instead of Lib/site-packages.
       files:
         - "**/site-packages/onnxruntime*/**"
+        - if: win
+          then:
+            - etc/conda/env_vars.d/onnxruntime.json
       python:
         # This needs to be coherent with the entry_points list defined around
         # https://github.com/microsoft/onnxruntime/blob/main/setup.py#L735
@@ -365,10 +372,14 @@ outputs:
             then:
               - python -c "from importlib.metadata import version; assert version('onnxruntime-gpu') == '${{ version }}'"
           - onnxruntime_test --help
+          - python test_ep_plugin_discovery.py
           - if: osx and arm64
             then:
               # The CoreML execution provider is built into onnxruntime on Apple Silicon.
               - python -c "import onnxruntime as ort; assert 'CoreMLExecutionProvider' in ort.get_available_providers(), ort.get_available_providers()"
+        files:
+          recipe:
+            - test_ep_plugin_discovery.py
       - if: match(python, "3.12.*")
         then:
           # 2024/05 hmaarrfk/jtilly

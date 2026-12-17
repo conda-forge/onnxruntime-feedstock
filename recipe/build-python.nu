@@ -87,6 +87,7 @@ if not $cross_compiling and not $cuda_enabled {
         "onnxruntime_test_python.py"
         "onnxruntime_test_python_global_threadpool.py"
         "onnxruntime_test_python_autoep.py"
+        "onnxruntime_test_python_ep_plugin_discovery.py"
         "onnxruntime_test_python_sparse_matmul.py"
         "onnxruntime_test_python_mlops.py"
     ] {

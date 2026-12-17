@@ -1,0 +1,708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mark Harfouche <mark.harfouche@gmail.com>
+Date: Tue, 15 Dec 2026 21:48:53 -0500
+Subject: [PATCH 14/14] Discover plugin EP libraries and register them once
+ needed
+
+Packages that ship a plugin EP library, like conda-forge's
+onnxruntime-ep-openvino, install a JSON manifest naming the library
+(absolute, or relative to the manifest), its registration name and its
+EPs:
+
+  {"registration_name": "OpenVINOExecutionProvider",
+   "library_path": "/opt/conda/lib/libonnxruntime_providers_openvino_plugin.so",
+   "ep_names": ["OpenVINOExecutionProvider", "OpenVINOExecutionProvider.AUTO"]}
+
+The Environment reads the manifests in the directories of
+ORT_EP_PLUGIN_PATH and in onnxruntime_EP_PLUGIN_DEFAULT_DIR, a CMake
+option for packagers, when it is created, without loading the libraries.
+A library is registered only once needed: by GetEpDevices(), by an EP
+selection policy, or by the Python API naming one of its EPs
+(providers=[...], SessionOptions.add_provider(), get_ep_devices()).
+get_available_providers() lists the EPs of the libraries not registered
+yet. Registering a discovered library explicitly takes it over before it
+is needed and is an alias of discovery's registration afterwards, so
+there are no duplicate OrtEpDevices.
+ORT_DISABLE_EP_PLUGIN_DISCOVERY=1 turns discovery off.
+---
+ cmake/CMakeLists.txt                          |   2 +
+ cmake/onnxruntime_session.cmake               |   4 +
+ .../onnxruntime/core/session/environment.h    |  42 ++++
+ onnxruntime/core/session/environment.cc       | 220 +++++++++++++++++-
+ onnxruntime/core/session/onnxruntime_c_api.cc |   1 +
+ .../core/session/provider_policy_context.cc   |   2 +
+ onnxruntime/core/session/utils.cc             |   2 +
+ .../python/onnxruntime_pybind_module.cc       |   7 +
+ .../python/onnxruntime_pybind_schema.cc       |   1 +
+ .../python/onnxruntime_pybind_state.cc        |   2 +
+ ...runtime_test_python_ep_plugin_discovery.py | 196 ++++++++++++++++
+ 11 files changed, 477 insertions(+), 2 deletions(-)
+ create mode 100644 onnxruntime/test/python/onnxruntime_test_python_ep_plugin_discovery.py
+
+diff --git a/cmake/CMakeLists.txt b/cmake/CMakeLists.txt
+index 8ce83cc..23312f4 100644
+--- a/cmake/CMakeLists.txt
++++ b/cmake/CMakeLists.txt
+@@ -163,6 +163,8 @@ option(onnxruntime_USE_VITISAI "Build with Vitis-AI" OFF)
+ option(onnxruntime_USE_TENSORRT "Build with TensorRT support" OFF)
+ option(onnxruntime_USE_TENSORRT_BUILTIN_PARSER "Use TensorRT builtin parser" OFF)
+ option(onnxruntime_ENABLE_LTO "Enable link time optimization" OFF)
++set(onnxruntime_EP_PLUGIN_DEFAULT_DIR "" CACHE STRING
++    "Directory searched for plugin EP library manifests after the ones in ORT_EP_PLUGIN_PATH")
+ option(onnxruntime_CROSS_COMPILING "Cross compiling onnx runtime" OFF)
+ option(onnxruntime_GCOV_COVERAGE "Compile with options necessary to run code coverage" OFF)
+ option(onnxruntime_DONT_VECTORIZE "Do not vectorize operations in Eigen" OFF)
+diff --git a/cmake/onnxruntime_session.cmake b/cmake/onnxruntime_session.cmake
+index ab66f3c..2557ae3 100644
+--- a/cmake/onnxruntime_session.cmake
++++ b/cmake/onnxruntime_session.cmake
+@@ -70,6 +70,10 @@ if(NOT MSVC)
+   set_source_files_properties(${ONNXRUNTIME_ROOT}/core/session/environment.cc PROPERTIES COMPILE_FLAGS  "-Wno-parentheses")
+ endif()
+ target_include_directories(onnxruntime_session PRIVATE ${ONNXRUNTIME_ROOT})
++if (onnxruntime_EP_PLUGIN_DEFAULT_DIR)
++  target_compile_definitions(onnxruntime_session PRIVATE
++                             ORT_EP_PLUGIN_DEFAULT_DIR="${onnxruntime_EP_PLUGIN_DEFAULT_DIR}")
++endif()
+ if (onnxruntime_USE_EXTENSIONS)
+   target_link_libraries(onnxruntime_session PRIVATE onnxruntime_extensions)
+ endif()
+diff --git a/include/onnxruntime/core/session/environment.h b/include/onnxruntime/core/session/environment.h
+index 503c3d2..7ef1297 100644
+--- a/include/onnxruntime/core/session/environment.h
++++ b/include/onnxruntime/core/session/environment.h
+@@ -6,10 +6,12 @@
+ #include <atomic>
+ #include <filesystem>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <vector>
+ #include <shared_mutex>
+ #include <string>
++#include <unordered_map>
+ 
+ #include "core/common/common.h"
+ #include "core/common/basic_types.h"
+@@ -140,6 +142,25 @@ class Environment {
+   Status RegisterExecutionProviderLibrary(const std::string& registration_name, const ORTCHAR_T* lib_path);
+   Status UnregisterExecutionProviderLibrary(const std::string& registration_name);
+ 
++  /**
++   * Plugin EP libraries are discovered from the JSON manifests in the directories listed in the ORT_EP_PLUGIN_PATH
++   * environment variable and in the build's default directory (onnxruntime_EP_PLUGIN_DEFAULT_DIR). A manifest names
++   * the library, its registration name and the EPs it provides. A relative library path is resolved against the
++   * manifest's directory:
++   *
++   *   {"registration_name": "OpenVINOExecutionProvider",
++   *    "library_path": "/opt/conda/lib/libonnxruntime_providers_openvino_plugin.so",
++   *    "ep_names": ["OpenVINOExecutionProvider", "OpenVINOExecutionProvider.AUTO"]}
++   *
++   * A discovered library is only registered once needed. This registers the discovered libraries that provide
++   * `ep_name`, or all of them if `ep_name` is nullptr. A library that fails to load is logged and skipped.
++   * ORT_DISABLE_EP_PLUGIN_DISCOVERY=1 disables discovery.
++   */
++  void RegisterDiscoveredEpLibraries(const std::string* ep_name = nullptr) const;
++
++  /// Names of the EPs provided by discovered libraries that are not registered yet.
++  std::vector<std::string> GetDiscoveredEpNames() const;
++
+   /**
+    * Passkey that restricts CreateAndRegisterStaticPluginEps() to OrtEnv, which is the only caller able to satisfy
+    * that function's ordering and locking requirements. Only OrtEnv can construct one.
+@@ -310,6 +331,27 @@ class Environment {
+   // registration name to EpInfo for library
+   std::unordered_map<std::string, std::unique_ptr<EpInfo>> ep_libraries_;
+ 
++  // Plugin EP library discovery, see RegisterDiscoveredEpLibraries().
++  struct DiscoveredEpLibrary {
++    std::string registration_name;
++    std::filesystem::path library_path;
++    std::vector<std::string> ep_names;
++  };
++
++  void DiscoverEpLibraries();
++  Status RegisterExecutionProviderLibraryFromPath(const std::string& registration_name, const ORTCHAR_T* lib_path);
++  Status UnregisterExecutionProviderLibraryByName(const std::string& registration_name);
++
++  // Recursive because a plugin EP may call ORT APIs that register discovered libraries while it is being loaded.
++  mutable std::recursive_mutex discovery_mutex_;
++  // Discovered libraries that are not registered yet.
++  mutable std::vector<DiscoveredEpLibrary> discovered_ep_libraries_;
++  mutable std::atomic<bool> has_discovered_ep_libraries_{false};
++  // Libraries registered by discovery: registration name to library path.
++  mutable std::unordered_map<std::string, std::filesystem::path> discovered_registrations_;
++  // An application's registration name of a library that discovery had already registered, to that registration.
++  std::unordered_map<std::string, std::string> ep_library_aliases_;
++
+   // combined set of OrtEpDevices for all registered OrtEpFactory instances
+   // std::vector so we can use directly in GetEpDevices.
+   // inefficient when EPs are unregistered but that is not expected to be a common operation.
+diff --git a/onnxruntime/core/session/environment.cc b/onnxruntime/core/session/environment.cc
+index bc8009b..4e732b9 100644
+--- a/onnxruntime/core/session/environment.cc
++++ b/onnxruntime/core/session/environment.cc
+@@ -5,10 +5,14 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <fstream>
++#include <nlohmann/json.hpp>
+ #include <gsl/gsl>
+ 
+ #include "core/common/basic_types.h"
+ #include "core/common/safeint.h"
++#include "core/common/path_string.h"
++#include "core/common/string_utils.h"
+ #include "core/framework/allocator.h"
+ #include "core/framework/allocator_utils.h"
+ #include "core/framework/error_code_helper.h"
+@@ -405,6 +409,9 @@ Internal copy node
+ #if !defined(ORT_MINIMAL_BUILD)
+     // register internal EPs for autoep selection
+     ORT_RETURN_IF_ERROR(CreateAndRegisterInternalEps());
++
++    // find installed plugin EP libraries, which are registered once needed
++    DiscoverEpLibraries();
+ #endif
+   }
+   ORT_CATCH(const std::exception& ex) {
+@@ -492,7 +499,7 @@ Environment::~Environment() {
+   // unregister any remaining EP libraries so they're cleaned up in a determistic way.
+   while (!ep_libraries_.empty()) {
+     auto it = ep_libraries_.begin();
+-    ORT_IGNORE_RETURN_VALUE(UnregisterExecutionProviderLibrary(it->first));
++    ORT_IGNORE_RETURN_VALUE(UnregisterExecutionProviderLibraryByName(it->first));
+   }
+ #endif
+ }
+@@ -767,7 +774,216 @@ Status Environment::CreateAndRegisterStaticPluginEps(StaticPluginEpRegistrationT
+   return Status::OK();
+ }
+ 
++namespace {
++constexpr const char* kEpPluginPathEnvVar = "ORT_EP_PLUGIN_PATH";
++constexpr const char* kDisableEpPluginDiscoveryEnvVar = "ORT_DISABLE_EP_PLUGIN_DISCOVERY";
++#ifdef _WIN32
++constexpr const char* kSearchPathSeparator = ";";
++#else
++constexpr const char* kSearchPathSeparator = ":";
++#endif
++
++// Set while this thread registers a discovered library, so that ORT APIs the library calls while it is being
++// loaded don't try to register discovered libraries themselves.
++thread_local bool registering_discovered_ep_library = false;
++
++std::vector<std::filesystem::path> GetEpPluginManifestDirs() {
++  std::vector<std::filesystem::path> dirs;
++  const std::string search_path = Env::Default().GetEnvironmentVar(kEpPluginPathEnvVar);
++  for (const auto& dir : utils::SplitString(search_path, kSearchPathSeparator)) {
++    dirs.emplace_back(ToPathString(dir));
++  }
++#ifdef ORT_EP_PLUGIN_DEFAULT_DIR
++  // The directory is in the install prefix, which a package manager may relocate by rewriting the literal in place
++  // and padding it with NULs. Reading it through a volatile pointer computes its length at run time.
++  static const char* volatile default_dir = ORT_EP_PLUGIN_DEFAULT_DIR;
++  const std::string default_dir_str{default_dir};
++  if (!default_dir_str.empty()) {
++    dirs.emplace_back(ToPathString(default_dir_str));
++  }
++#endif
++  return dirs;
++}
++
++void LogDiscoveryWarning(const std::string& message) {
++  if (logging::LoggingManager::HasDefaultLogger()) {
++    LOGS_DEFAULT(WARNING) << message;
++  }
++}
++
++bool IsSameFile(const std::filesystem::path& a, const std::filesystem::path& b) {
++  std::error_code ec;
++  const bool same = std::filesystem::equivalent(a, b, ec);
++  return !ec && same;
++}
++}  // namespace
++
++void Environment::DiscoverEpLibraries() {
++  const std::string disable = Env::Default().GetEnvironmentVar(kDisableEpPluginDiscoveryEnvVar);
++  if (!disable.empty() && disable != "0") {
++    return;
++  }
++
++  std::lock_guard<std::recursive_mutex> lock{discovery_mutex_};
++  for (const auto& dir : GetEpPluginManifestDirs()) {
++    std::error_code ec;
++    std::vector<std::filesystem::path> manifests;
++    for (std::filesystem::directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
++      if (it->path().extension() == ORT_TSTR(".json") && it->is_regular_file(ec)) {
++        manifests.push_back(it->path());
++      }
++    }
++    std::sort(manifests.begin(), manifests.end());
++
++    for (const auto& manifest : manifests) {
++      const std::string manifest_name = PathToUTF8String(manifest.native());
++      std::ifstream file{manifest};
++      const auto json = nlohmann::json::parse(file, nullptr, /*allow_exceptions*/ false);
++      const auto is_string_array = [](const nlohmann::json& j) {
++        return j.is_array() && std::all_of(j.begin(), j.end(), [](const auto& e) { return e.is_string(); });
++      };
++      if (!json.is_object() ||
++          !json.contains("registration_name") || !json["registration_name"].is_string() ||
++          !json.contains("library_path") || !json["library_path"].is_string() ||
++          (json.contains("ep_names") && !is_string_array(json["ep_names"]))) {
++        LogDiscoveryWarning("Ignoring invalid plugin EP manifest " + manifest_name);
++        continue;
++      }
++
++      DiscoveredEpLibrary library;
++      library.registration_name = json["registration_name"].get<std::string>();
++      library.library_path = ToPathString(json["library_path"].get<std::string>());
++      if (library.library_path.is_relative()) {
++        library.library_path = manifest.parent_path() / library.library_path;
++      }
++      library.library_path = library.library_path.lexically_normal();
++      library.ep_names = json.contains("ep_names") ? json["ep_names"].get<std::vector<std::string>>()
++                                                   : std::vector<std::string>{library.registration_name};
++
++      // The first manifest of a registration name wins, so ORT_EP_PLUGIN_PATH overrides the default directory.
++      const bool known = ep_libraries_.count(library.registration_name) != 0 ||
++                         std::any_of(discovered_ep_libraries_.begin(), discovered_ep_libraries_.end(),
++                                     [&](const auto& l) { return l.registration_name == library.registration_name; });
++      if (known) {
++        continue;
++      }
++      if (!std::filesystem::is_regular_file(library.library_path, ec)) {
++        LogDiscoveryWarning("Ignoring plugin EP manifest " + manifest_name + ": " +
++                            PathToUTF8String(library.library_path.native()) + " does not exist");
++        continue;
++      }
++      discovered_ep_libraries_.push_back(std::move(library));
++    }
++  }
++  has_discovered_ep_libraries_ = !discovered_ep_libraries_.empty();
++}
++
++void Environment::RegisterDiscoveredEpLibraries(const std::string* ep_name) const {
++  if (!has_discovered_ep_libraries_ || registering_discovered_ep_library) {
++    return;
++  }
++
++  std::lock_guard<std::recursive_mutex> lock{discovery_mutex_};
++  // Environment instances are never const objects; registration only completes their lazy initialization.
++  auto& self = const_cast<Environment&>(*this);
++  for (;;) {
++    auto it = std::find_if(discovered_ep_libraries_.begin(), discovered_ep_libraries_.end(), [&](const auto& l) {
++      return ep_name == nullptr ||
++             std::find(l.ep_names.begin(), l.ep_names.end(), *ep_name) != l.ep_names.end();
++    });
++    if (it == discovered_ep_libraries_.end()) {
++      break;
++    }
++
++    DiscoveredEpLibrary library = std::move(*it);
++    discovered_ep_libraries_.erase(it);
++    has_discovered_ep_libraries_ = !discovered_ep_libraries_.empty();
++
++    registering_discovered_ep_library = true;
++    const auto status = self.RegisterExecutionProviderLibraryFromPath(library.registration_name,
++                                                                      library.library_path.c_str());
++    registering_discovered_ep_library = false;
++
++    if (!status.IsOK()) {
++      LogDiscoveryWarning("Failed to register plugin EP library " +
++                          PathToUTF8String(library.library_path.native()) + " as " +
++                          library.registration_name + ": " + status.ErrorMessage());
++      continue;
++    }
++    discovered_registrations_.emplace(library.registration_name, std::move(library.library_path));
++  }
++}
++
++std::vector<std::string> Environment::GetDiscoveredEpNames() const {
++  std::vector<std::string> names;
++  if (!has_discovered_ep_libraries_) {
++    return names;
++  }
++
++  std::lock_guard<std::recursive_mutex> lock{discovery_mutex_};
++  for (const auto& library : discovered_ep_libraries_) {
++    for (const auto& name : library.ep_names) {
++      if (std::find(names.begin(), names.end(), name) == names.end()) {
++        names.push_back(name);
++      }
++    }
++  }
++  return names;
++}
++
+ Status Environment::RegisterExecutionProviderLibrary(const std::string& registration_name, const ORTCHAR_T* lib_path) {
++  std::lock_guard<std::recursive_mutex> lock{discovery_mutex_};
++  const std::filesystem::path path{lib_path};
++
++  // An application registering a discovered library, or a library under a discovered registration name, before it
++  // is needed takes over.
++  const auto removed = std::erase_if(discovered_ep_libraries_, [&](const auto& l) {
++    return l.registration_name == registration_name || IsSameFile(l.library_path, path);
++  });
++  if (removed != 0) {
++    has_discovered_ep_libraries_ = !discovered_ep_libraries_.empty();
++  }
++
++  // Registering a library that discovery already registered would duplicate its OrtEpDevices.
++  for (const auto& [name, registered_path] : discovered_registrations_) {
++    if (IsSameFile(registered_path, path)) {
++      if (name != registration_name) {
++        ep_library_aliases_[registration_name] = name;
++      }
++      return Status::OK();
++    }
++  }
++
++  return RegisterExecutionProviderLibraryFromPath(registration_name, lib_path);
++}
++
++Status Environment::UnregisterExecutionProviderLibrary(const std::string& name) {
++  std::lock_guard<std::recursive_mutex> lock{discovery_mutex_};
++  // a copy, as `name` may refer to a key of ep_libraries_, which unregistering erases
++  const std::string registration_name = name;
++
++  // A discovered library that is not registered yet is just forgotten.
++  if (std::erase_if(discovered_ep_libraries_,
++                    [&](const auto& l) { return l.registration_name == registration_name; }) != 0) {
++    has_discovered_ep_libraries_ = !discovered_ep_libraries_.empty();
++    return Status::OK();
++  }
++
++  // Unregistering an application's registration of a library that discovery registered leaves the library
++  // registered, as it was before the application registered it.
++  if (ep_library_aliases_.erase(registration_name) != 0) {
++    return Status::OK();
++  }
++
++  ORT_RETURN_IF_ERROR(UnregisterExecutionProviderLibraryByName(registration_name));
++  if (discovered_registrations_.erase(registration_name) != 0) {
++    std::erase_if(ep_library_aliases_, [&](const auto& alias) { return alias.second == registration_name; });
++  }
++  return Status::OK();
++}
++
++Status Environment::RegisterExecutionProviderLibraryFromPath(const std::string& registration_name,
++                                                             const ORTCHAR_T* lib_path) {
+   std::lock_guard<std::mutex> lock{mutex_};
+ 
+ #if defined(_WIN32) || defined(ORT_USE_TELEMETRY)
+@@ -797,7 +1013,7 @@ Status Environment::RegisterExecutionProviderLibrary(const std::string& registra
+   return RegisterExecutionProviderLibrary(registration_name, std::move(ep_library), internal_factories);
+ }
+ 
+-Status Environment::UnregisterExecutionProviderLibrary(const std::string& registration_name) {
++Status Environment::UnregisterExecutionProviderLibraryByName(const std::string& registration_name) {
+   std::lock_guard<std::mutex> lock{mutex_};
+ 
+   if (ep_libraries_.count(registration_name) == 0) {
+diff --git a/onnxruntime/core/session/onnxruntime_c_api.cc b/onnxruntime/core/session/onnxruntime_c_api.cc
+index 0e78b47..985b8c8 100644
+--- a/onnxruntime/core/session/onnxruntime_c_api.cc
++++ b/onnxruntime/core/session/onnxruntime_c_api.cc
+@@ -3777,6 +3777,7 @@ ORT_API_STATUS_IMPL(OrtApis::UnregisterExecutionProviderLibrary, _In_ OrtEnv* en
+ ORT_API_STATUS_IMPL(OrtApis::GetEpDevices, _In_ const OrtEnv* env,
+                     _Outptr_ const OrtEpDevice* const** ep_devices, _Out_ size_t* num_ep_devices) {
+   API_IMPL_BEGIN
++  env->GetEnvironment().RegisterDiscoveredEpLibraries();
+   const auto& execution_devices = env->GetEnvironment().GetOrtEpDevices();
+   *ep_devices = execution_devices.data();
+   *num_ep_devices = execution_devices.size();
+diff --git a/onnxruntime/core/session/provider_policy_context.cc b/onnxruntime/core/session/provider_policy_context.cc
+index d123cac..26d3dbc 100644
+--- a/onnxruntime/core/session/provider_policy_context.cc
++++ b/onnxruntime/core/session/provider_policy_context.cc
+@@ -327,6 +327,7 @@ Status ProviderPolicyContext::SelectEpsForModelPackage(const Environment& env,
+   // Get the list of devices from the environment and order them.
+   // Ordered by preference within each type. NPU -> GPU -> NPU
+   // TODO: Should environment.cc do the ordering?
++  env.RegisterDiscoveredEpLibraries();
+   execution_devices = OrderDevices(env.GetOrtEpDevices());
+ 
+   ORT_RETURN_IF_ERROR(SelectEpDevices(execution_devices, options, model_metadata, devices_selected));
+@@ -368,6 +369,7 @@ Status ProviderPolicyContext::SelectEpsForSession(const Environment& env, const
+   // Get the list of devices from the environment and order them.
+   // Ordered by preference within each type. NPU -> GPU -> NPU
+   // TODO: Should environment.cc do the ordering?
++  env.RegisterDiscoveredEpLibraries();
+   std::vector<const OrtEpDevice*> execution_devices = OrderDevices(env.GetOrtEpDevices());
+ 
+   // The list of devices selected by policies
+diff --git a/onnxruntime/core/session/utils.cc b/onnxruntime/core/session/utils.cc
+index df221c8..7587066 100644
+--- a/onnxruntime/core/session/utils.cc
++++ b/onnxruntime/core/session/utils.cc
+@@ -313,6 +313,7 @@ static OrtStatus* CreateSessionAndLoadSingleModelImpl(_In_ const OrtSessionOptio
+       options->value.ep_selection_policy.enable) {
+     InlinedVector<OrtCustomOpDomain*> all_ep_custom_op_domains;
+ 
++    env.RegisterDiscoveredEpLibraries();
+     for (const OrtEpDevice* ep_device : env.GetOrtEpDevices()) {
+       InlinedVector<OrtCustomOpDomain*> domains;
+       ORT_API_RETURN_IF_STATUS_NOT_OK(GetCustomOpDomainsFromEpDevice(*ep_device, domains));
+@@ -429,6 +430,7 @@ static OrtStatus* CreateSessionAndLoadModelImpl(_In_ const OrtSessionOptions* op
+       options->value.ep_selection_policy.enable) {
+     InlinedVector<OrtCustomOpDomain*> all_ep_custom_op_domains;
+ 
++    env.RegisterDiscoveredEpLibraries();
+     for (const OrtEpDevice* ep_device : env.GetOrtEpDevices()) {
+       InlinedVector<OrtCustomOpDomain*> domains;
+       ORT_API_RETURN_IF_STATUS_NOT_OK(GetCustomOpDomainsFromEpDevice(*ep_device, domains));
+diff --git a/onnxruntime/python/onnxruntime_pybind_module.cc b/onnxruntime/python/onnxruntime_pybind_module.cc
+index 4eb3091..b00996a 100644
+--- a/onnxruntime/python/onnxruntime_pybind_module.cc
++++ b/onnxruntime/python/onnxruntime_pybind_module.cc
+@@ -140,6 +140,13 @@ PYBIND11_MODULE(onnxruntime_pybind11_state, m) {
+             available.push_back(ep_device->ep_name);
+           }
+         }
++
++        // EPs of discovered plugin EP libraries, without registering them.
++        for (auto& ep_name : GetEnv().GetDiscoveredEpNames()) {
++          if (existing.insert(ep_name).second) {
++            available.push_back(std::move(ep_name));
++          }
++        }
+ #endif
+         return available;
+       },
+diff --git a/onnxruntime/python/onnxruntime_pybind_schema.cc b/onnxruntime/python/onnxruntime_pybind_schema.cc
+index cdc3149..ab0b078 100644
+--- a/onnxruntime/python/onnxruntime_pybind_schema.cc
++++ b/onnxruntime/python/onnxruntime_pybind_schema.cc
+@@ -98,6 +98,7 @@ void addGlobalSchemaFunctions(pybind11::module& m) {
+       [](const std::string& ep_name) -> std::vector<onnxruntime::KernelDef> {
+         std::vector<onnxruntime::KernelDef> result;
+         auto& env = GetEnv();
++        env.RegisterDiscoveredEpLibraries(&ep_name);
+ 
+         // Collect all OrtEpDevice pointers matching the requested EP name.
+         std::vector<const OrtEpDevice*> selected_devices;
+diff --git a/onnxruntime/python/onnxruntime_pybind_state.cc b/onnxruntime/python/onnxruntime_pybind_state.cc
+index 67e535a..7478efd 100644
+--- a/onnxruntime/python/onnxruntime_pybind_state.cc
++++ b/onnxruntime/python/onnxruntime_pybind_state.cc
+@@ -863,6 +863,7 @@ void RegisterTensorRTPluginsAsCustomOps(PySessionOptions& so, const ProviderOpti
+ static const OrtEpDevice* FindRegisteredPluginEpDevice(
+     const std::string& ep_name,
+     const ProviderOptions* provider_options) {
++  GetEnv().RegisterDiscoveredEpLibraries(&ep_name);
+   const auto& ep_devices = GetEnv().GetOrtEpDevices();
+   if (ep_devices.empty()) {
+     return nullptr;
+@@ -1993,6 +1994,7 @@ Note:
+       "get_ep_devices",
+       []() -> const std::vector<const OrtEpDevice*>& {
+ #if !defined(ORT_MINIMAL_BUILD)
++        GetEnv().RegisterDiscoveredEpLibraries();
+         return GetEnv().GetOrtEpDevices();
+ #else
+         ORT_THROW("OrtEpDevices are not supported in this build");
+diff --git a/onnxruntime/test/python/onnxruntime_test_python_ep_plugin_discovery.py b/onnxruntime/test/python/onnxruntime_test_python_ep_plugin_discovery.py
+new file mode 100644
+index 0000000..adc70fa
+--- /dev/null
++++ b/onnxruntime/test/python/onnxruntime_test_python_ep_plugin_discovery.py
+@@ -0,0 +1,196 @@
++# Licensed under the MIT License.
++"""Tests discovery of plugin EP libraries from ORT_EP_PLUGIN_PATH, see Environment::RegisterDiscoveredEpLibraries."""
++
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import textwrap
++import unittest
++
++from helper import get_name, get_shared_library_filename_for_platform
++
++# The example plugin EP names its EP after its registration name and offers a CPU device on every platform.
++EXAMPLE_EP_LIBRARY = get_shared_library_filename_for_platform("example_plugin_ep")
++
++PRELUDE = textwrap.dedent(
++    """
++    import os, sys, warnings
++
++    def loaded():
++        if not sys.platform.startswith("linux"):
++            return None
++        with open("/proc/self/maps") as f:
++            return any(os.path.basename(LIBRARY) in line for line in f)
++
++    import onnxruntime as ort
++    warnings.simplefilter("error")
++
++    def plugin_devices():
++        # built-in EPs such as CoreML also have OrtEpDevices
++        return [d.ep_name for d in ort.get_ep_devices() if d.ep_name in (EP, "mine")]
++    """
++)
++
++
++class TestEpPluginDiscovery(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        try:
++            cls.library = os.path.realpath(get_name(EXAMPLE_EP_LIBRARY))
++        except FileNotFoundError:
++            raise unittest.SkipTest(f"{EXAMPLE_EP_LIBRARY} not found") from None
++        cls.model = os.path.realpath(get_name("mul_1.onnx"))
++
++    def run_script(self, script, ep_name="example_ep", manifest=None, env=None):
++        with tempfile.TemporaryDirectory() as manifest_dir:
++            if manifest is None:
++                manifest = json.dumps(
++                    {"registration_name": ep_name, "library_path": self.library, "ep_names": [ep_name]}
++                )
++            with open(os.path.join(manifest_dir, "example.json"), "w") as f:
++                f.write(manifest)
++            full_env = {**os.environ, "ORT_EP_PLUGIN_PATH": manifest_dir, **(env or {})}
++            code = f"LIBRARY = {self.library!r}\nMODEL = {self.model!r}\nEP = {ep_name!r}\n" + PRELUDE
++            code += textwrap.dedent(script)
++            result = subprocess.run(
++                [sys.executable, "-c", code], env=full_env, capture_output=True, text=True, check=False
++            )
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        # ORT logs UTF-16 to the console on Windows
++        return (result.stdout + result.stderr).replace("\x00", "")
++
++    def test_listed_without_loading(self):
++        self.run_script(
++            """
++            assert EP in ort.get_available_providers()
++            ort.InferenceSession(MODEL, providers=["CPUExecutionProvider"])
++            assert loaded() in (False, None)
++            assert EP in [d.ep_name for d in ort.get_ep_devices()]
++            assert loaded() in (True, None)
++            """
++        )
++
++    def test_session_by_name(self):
++        self.run_script(
++            """
++            sess = ort.InferenceSession(MODEL, providers=[EP, "CPUExecutionProvider"])
++            assert sess.get_providers()[0] == EP, sess.get_providers()
++            """
++        )
++
++    def test_session_by_name_of_provider_not_in_build(self):
++        # A provider type ORT knows but this build lacks, like OpenVINO in conda-forge's onnxruntime.
++        ep_name = "OpenVINOExecutionProvider"
++        if ep_name in self.run_script("print(ort.get_available_providers())", env={"ORT_DISABLE_EP_PLUGIN_DISCOVERY": "1"}):
++            self.skipTest(f"{ep_name} is built into onnxruntime")
++        self.run_script(
++            """
++            sess = ort.InferenceSession(MODEL, providers=[EP, "CPUExecutionProvider"])
++            assert sess.get_providers()[0] == EP, sess.get_providers()
++            so = ort.SessionOptions()
++            so.add_provider(EP, {})
++            sess = ort.InferenceSession(MODEL, sess_options=so)
++            assert sess.get_providers()[0] == EP, sess.get_providers()
++            """,
++            ep_name=ep_name,
++        )
++
++    def test_selection_policy(self):
++        self.run_script(
++            """
++            so = ort.SessionOptions()
++            so.set_provider_selection_policy_delegate(
++                lambda devices, *args: [d for d in devices if d.ep_name == EP]
++            )
++            sess = ort.InferenceSession(MODEL, sess_options=so)
++            assert sess.get_providers()[0] == EP, sess.get_providers()
++            """
++        )
++
++    def test_explicit_registration_before_use(self):
++        # The documented way to use a plugin EP keeps working, without duplicate devices.
++        self.run_script(
++            """
++            ort.register_execution_provider_library("mine", LIBRARY)
++            names = plugin_devices()
++            assert names == ["mine"], names
++            ort.unregister_execution_provider_library("mine")
++            assert plugin_devices() == [], plugin_devices()
++            """
++        )
++
++    def test_explicit_registration_after_use(self):
++        self.run_script(
++            """
++            ort.get_ep_devices()
++            ort.register_execution_provider_library("mine", LIBRARY)
++            names = plugin_devices()
++            assert names == [EP], names
++            # Discovery's registration stays, as it was before.
++            ort.unregister_execution_provider_library("mine")
++            names = plugin_devices()
++            assert names == [EP], names
++            ort.unregister_execution_provider_library(EP)
++            assert plugin_devices() == [], plugin_devices()
++            """
++        )
++
++    def test_explicit_registration_under_discovered_name(self):
++        self.run_script(
++            """
++            ort.get_ep_devices()
++            ort.register_execution_provider_library(EP, LIBRARY)
++            names = plugin_devices()
++            assert names == [EP], names
++            """
++        )
++
++    def test_disabled(self):
++        self.run_script(
++            """
++            assert EP not in ort.get_available_providers()
++            assert EP not in [d.ep_name for d in ort.get_ep_devices()]
++            """,
++            env={"ORT_DISABLE_EP_PLUGIN_DISCOVERY": "1"},
++        )
++
++    def test_invalid_manifest(self):
++        out = self.run_script(
++            """
++            assert plugin_devices() == [], plugin_devices()
++            """,
++            manifest="{not json",
++        )
++        self.assertIn("Ignoring invalid plugin EP manifest", out)
++
++    def test_relative_library_path(self):
++        # A relative library_path is relative to the manifest's directory.
++        with tempfile.TemporaryDirectory() as lib_dir:
++            lib = os.path.join(lib_dir, "lib", os.path.basename(self.library))
++            os.makedirs(os.path.dirname(lib))
++            shutil.copy(self.library, lib)
++            manifest_dir = os.path.join(lib_dir, "share", "onnxruntime", "ep_plugins")
++            os.makedirs(manifest_dir)
++            with open(os.path.join(manifest_dir, "example.json"), "w") as f:
++                json.dump(
++                    {
++                        "registration_name": "example_ep",
++                        "library_path": os.path.join("..", "..", "..", "lib", os.path.basename(lib)),
++                        "ep_names": ["example_ep"],
++                    },
++                    f,
++                )
++            self.run_script(
++                """
++                assert "example_ep" in [d.ep_name for d in ort.get_ep_devices()]
++                """,
++                env={"ORT_EP_PLUGIN_PATH": manifest_dir},
++            )
++
++if __name__ == "__main__":
++    unittest.main(verbosity=1)
